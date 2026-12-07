@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 
 const MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
+const providerLabel = () => ((process.env.AI_PROVIDER || 'claude').toLowerCase() === 'gemini' ? 'gemini:' + (process.env.GEMINI_MODEL || 'gemini-2.5-flash') : MODEL);
 const KB_PATH = path.join(__dirname, 'knowledge.md');
 const MAX_HISTORY = 12;            // messages remembered per customer
 const HISTORY_TTL_MS = 24 * 3600e3; // forget a customer's chat after 24h
@@ -69,6 +70,33 @@ async function callClaude(system, messages) {
   return (data.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
 }
 
+// ---------- Gemini API (free tier option) ----------
+async function callGemini(system, messages) {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) throw new Error('GEMINI_API_KEY is not set');
+  const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: system }] },
+      contents: messages.map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })),
+      generationConfig: { maxOutputTokens: 600 },
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`Gemini API ${res.status}: ${JSON.stringify(data).slice(0, 300)}`);
+  const parts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
+  const text = parts.map((p) => p.text || '').join('');
+  if (!text) throw new Error('Gemini returned no text: ' + JSON.stringify(data).slice(0, 200));
+  return text;
+}
+
+// Which AI to use: AI_PROVIDER=gemini (free tier) or claude (default)
+function callAI(system, messages) {
+  return (process.env.AI_PROVIDER || 'claude').toLowerCase() === 'gemini' ? callGemini(system, messages) : callClaude(system, messages);
+}
+
 // ---------- conversation memory ----------
 const histories = new Map(); // userId -> { at, msgs: [{role, content}] }
 
@@ -93,7 +121,7 @@ function resetHistory(userId) { histories.delete(userId); }
 
 // ---------- main entry ----------
 // Returns { replies: [string], handoff: null | {reason, kind}, orderText?: string }
-async function respond(userId, text, ask = callClaude) {
+async function respond(userId, text, ask = callAI) {
   const kb = readKnowledge();
   const h = getHistory(userId);
   push(h, 'user', text);
@@ -102,11 +130,11 @@ async function respond(userId, text, ask = callClaude) {
   try {
     raw = await ask(buildSystemPrompt(kb), h.msgs);
   } catch (err) {
-    console.error('[claude error]', err.message);
+    console.error('[ai error]', err.message);
     h.msgs.pop();
     return {
       replies: ['Sorry po, may technical issue po kami saglit. Ang admin na po ang magrereply sa inyo. 🙏'],
-      handoff: { kind: 'error', reason: 'Claude error: ' + err.message },
+      handoff: { kind: 'error', reason: 'AI error: ' + err.message },
     };
   }
 
@@ -135,4 +163,4 @@ async function respond(userId, text, ask = callClaude) {
   return { replies, handoff, orderText: done ? text : undefined };
 }
 
-module.exports = { respond, resetHistory, section, getOrderForm, getCompletedReply, buildSystemPrompt, readKnowledge, MODEL };
+module.exports = { callGemini, callAI, respond, resetHistory, section, getOrderForm, getCompletedReply, buildSystemPrompt, readKnowledge, MODEL, providerLabel };

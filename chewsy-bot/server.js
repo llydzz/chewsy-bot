@@ -67,7 +67,9 @@ async function handleEvent(ev) {
   // Admin typed a reply manually in Page Inbox -> bot goes quiet for that customer
   if (ev.message && ev.message.is_echo) {
     const customer = ev.recipient && ev.recipient.id;
-    const mine = sentMids.has(ev.message.mid) || (lastSend[customer] && Date.now() - lastSend[customer] < 5000);
+    const fromThisApp = process.env.APP_ID && String(ev.message.app_id) === String(process.env.APP_ID);
+    const mine = fromThisApp || sentMids.has(ev.message.mid) || (lastSend[customer] && Date.now() - lastSend[customer] < 20000);
+    console.log(`[echo] to=${customer} app_id=${ev.message.app_id || 'none'} mine=${!!mine}`);
     if (customer && !mine) { pause(customer, 'admin replied manually'); console.log('[admin replied] bot paused for', customer); }
     return;
   }
@@ -143,9 +145,9 @@ const server = http.createServer(async (req, res) => {
 });
 
 if (require.main === module) {
-  for (const k of ['ANTHROPIC_API_KEY', 'PAGE_ACCESS_TOKEN', 'VERIFY_TOKEN', 'APP_SECRET']) {
+  for (const k of [(process.env.AI_PROVIDER || '').toLowerCase() === 'gemini' ? 'GEMINI_API_KEY' : 'ANTHROPIC_API_KEY', 'PAGE_ACCESS_TOKEN', 'VERIFY_TOKEN', 'APP_SECRET']) {
     if (!process.env[k]) console.warn(`WARNING: ${k} is not set`);
   }
-  server.listen(PORT, () => console.log(`CHEWSY bot listening on port ${PORT} (model ${bot.MODEL})`));
+  server.listen(PORT, () => console.log(`CHEWSY bot listening on port ${PORT} (ai ${bot.providerLabel()})`));
 }
 module.exports = { server, handleEvent, validSignature };
