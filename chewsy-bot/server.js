@@ -23,8 +23,12 @@ const HANDOFF_LOG = path.join(__dirname, 'handoffs.log');
 
 // ---------- paused customers (human handoff) ----------
 let paused = {}; // userId -> { since, until|null, reason }
-try { paused = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); } catch (_) {}
-const saveState = () => { try { fs.writeFileSync(STATE_FILE, JSON.stringify(paused)); } catch (_) {} };
+let botOff = false; // global switch: /admin/off and /admin/on
+try {
+  const st = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+  if (st && st.paused) { paused = st.paused; botOff = !!st.botOff; } else paused = st || {};
+} catch (_) {}
+const saveState = () => { try { fs.writeFileSync(STATE_FILE, JSON.stringify({ paused, botOff })); } catch (_) {} };
 function isPaused(id) {
   const p = paused[id];
   if (!p) return false;
@@ -70,12 +74,18 @@ async function handleEvent(ev) {
     const fromThisApp = process.env.APP_ID && String(ev.message.app_id) === String(process.env.APP_ID);
     const mine = fromThisApp || sentMids.has(ev.message.mid) || (lastSend[customer] && Date.now() - lastSend[customer] < 20000);
     console.log(`[echo] to=${customer} app_id=${ev.message.app_id || 'none'} mine=${!!mine}`);
-    if (customer && !mine) { pause(customer, 'admin replied manually'); console.log('[admin replied] bot paused for', customer); }
+    if (customer && !mine) {
+      const waiting = cancelPending(customer); // admin answered in time: bot stays quiet for those messages
+      bot.noteAdminReply(customer, ev.message.text, waiting);
+      if (DELAY_MS <= 0) { pause(customer, 'admin replied manually'); console.log('[admin replied] bot paused for', customer); }
+      else console.log('[admin replied] bot will wait again on the next message from', customer);
+    }
     return;
   }
   const userId = ev.sender && ev.sender.id;
   if (!userId || !ev.message) return;
   if (ev.message.mid) { if (seen.has(ev.message.mid)) return; seen.add(ev.message.mid); if (seen.size > 1000) seen.delete(seen.values().next().value); }
+  if (botOff) { console.log('[bot is OFF] ignoring message from', userId); return; }
   if (isPaused(userId)) { console.log('[paused] ignoring message from', userId); return; }
 
   let text = ev.message.text;
@@ -83,6 +93,15 @@ async function handleEvent(ev) {
     const kinds = (ev.message.attachments || []).map((a) => a.type).join(', ') || 'attachment';
     text = `[customer sent: ${kinds}]`;
   }
+  schedule(userId, text);
+}
+
+// ---------- wait for the admin first, then answer ----------
+// If the admin does not reply within REPLY_DELAY_MINUTES (default 10), the bot answers
+// everything the customer sent in the meantime. 0 = answer immediately.
+const DELAY_MS = Number(process.env.REPLY_DELAY_MINUTES ?? 10) * 60e3;
+const pending = {}; // userId -> { texts: [], timer }
+async function answer(userId, text) {
   fb({ recipient: { id: userId }, sender_action: 'typing_on' }).catch(() => {});
   const out = await bot.respond(userId, text);
   for (const r of out.replies) await sendText(userId, r);
@@ -90,6 +109,30 @@ async function handleEvent(ev) {
     pause(userId, out.handoff.reason);
     logHandoff(userId, out.handoff, out.orderText ? 'ORDER MESSAGE:\n' + out.orderText : '');
   }
+}
+function queueAnswer(userId, text) {
+  queues[userId] = (queues[userId] || Promise.resolve()).then(() => answer(userId, text)).catch((e) => console.error('[handler error]', e));
+}
+function schedule(userId, text) {
+  if (DELAY_MS <= 0) { queueAnswer(userId, text); return; }
+  const p = pending[userId] || (pending[userId] = { texts: [], timer: null });
+  p.texts.push(text);
+  if (!p.timer) {
+    console.log(`[waiting] ${userId}: bot will answer in ${DELAY_MS / 60e3} min if admin does not reply`);
+    p.timer = setTimeout(() => {
+      const joined = p.texts.join('\n');
+      delete pending[userId];
+      if (botOff || isPaused(userId)) return;
+      console.log(`[auto-reply] admin did not answer ${userId}, bot answers now`);
+      queueAnswer(userId, joined);
+    }, DELAY_MS);
+  }
+}
+function cancelPending(userId) {
+  const p = pending[userId];
+  if (!p) return [];
+  clearTimeout(p.timer); delete pending[userId];
+  return p.texts;
 }
 
 // ---------- HTTP server ----------
@@ -134,9 +177,17 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname.startsWith('/admin/')) {
     if (!ADMIN_KEY || url.searchParams.get('key') !== ADMIN_KEY) { res.statusCode = 403; res.end('Forbidden'); return; }
     res.setHeader('content-type', 'text/plain; charset=utf-8');
-    if (url.pathname === '/admin/paused') { res.end(JSON.stringify(paused, null, 2) || '{}'); return; }
+    if (url.pathname === '/admin/paused') { res.end((botOff ? 'BOT IS OFF FOR EVERYONE\n' : '') + JSON.stringify(paused, null, 2)); return; }
+    if (url.pathname === '/admin/off') { botOff = true; saveState(); res.end('Bot is OFF for everyone. Use /admin/on to turn it back on.'); return; }
+    if (url.pathname === '/admin/on') { botOff = false; saveState(); res.end('Bot is ON.'); return; }
+    if (url.pathname === '/admin/pause') {
+      const u = url.searchParams.get('user');
+      if (!u) { res.end('Add &user=ID'); return; }
+      cancelPending(u); pause(u, 'paused by admin link'); res.end('Bot paused for ' + u); return;
+    }
     if (url.pathname === '/admin/resume') {
       const u = url.searchParams.get('user');
+      if (!u) { res.end('Add &user=all or &user=ID'); return; }
       if (u === 'all') paused = {}; else delete paused[u];
       saveState(); res.end('OK, bot is back on for: ' + u); return;
     }

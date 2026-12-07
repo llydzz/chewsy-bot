@@ -119,6 +119,12 @@ function push(h, role, content) {
   h.at = Date.now();
 }
 function resetHistory(userId) { histories.delete(userId); }
+// Remember what the admin typed manually, so the bot knows the conversation when it takes over.
+function noteAdminReply(userId, text, customerTexts = []) {
+  const h = getHistory(userId);
+  if (customerTexts.length) push(h, 'user', customerTexts.join('\n'));
+  if (text && h.msgs.length) push(h, 'assistant', '[admin replied] ' + text);
+}
 
 // ---------- main entry ----------
 // Returns { replies: [string], handoff: null | {reason, kind}, orderText?: string }
@@ -164,4 +170,4 @@ async function respond(userId, text, ask = callAI) {
   return { replies, handoff, orderText: done ? text : undefined };
 }
 
-module.exports = { callGemini, callAI, respond, resetHistory, section, getOrderForm, getCompletedReply, buildSystemPrompt, readKnowledge, MODEL, providerLabel };
+module.exports = { callGemini, callAI, respond, resetHistory, noteAdminReply, section, getOrderForm, getCompletedReply, buildSystemPrompt, readKnowledge, MODEL, providerLabel };
