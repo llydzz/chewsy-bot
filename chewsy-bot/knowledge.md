@@ -41,7 +41,8 @@ Delivery fees per area (from CHEWSY's own page message). Quote these exactly whe
 ## Payment
 - GCash, Maya, GoTyme, MariBank
 - Cash is for pick-up only.
-- The admin sends the payment details after confirming the order.
+- If the customer asks for the QR of a payment method, send it (if that QR is available). After sending, ask them to send a screenshot of their payment here, and say the admin will confirm.
+- For methods without a QR available, the admin sends the payment details.
 
 ## Ordering
 - Orders are either PRE-ORDER (order the day before) or ON-HAND, depending on what the page posted that day.

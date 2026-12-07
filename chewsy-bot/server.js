@@ -56,12 +56,25 @@ async function fb(body) {
   if (!res.ok) console.error('[send error]', res.status, JSON.stringify(data).slice(0, 300));
   return data;
 }
+function remember(userId, d) {
+  if (d && d.message_id) { sentMids.add(d.message_id); if (sentMids.size > 500) sentMids.delete(sentMids.values().next().value); }
+  lastSend[userId] = Date.now();
+}
 async function sendText(userId, text) {
   for (let i = 0; i < text.length; i += 1900) { // FB limit is 2000 chars
-    const d = await fb({ recipient: { id: userId }, messaging_type: 'RESPONSE', message: { text: text.slice(i, i + 1900) } });
-    if (d.message_id) { sentMids.add(d.message_id); if (sentMids.size > 500) sentMids.delete(sentMids.values().next().value); }
-    lastSend[userId] = Date.now();
+    remember(userId, await fb({ recipient: { id: userId }, messaging_type: 'RESPONSE', message: { text: text.slice(i, i + 1900) } }));
   }
+}
+// Public address of this server (Render sets RENDER_EXTERNAL_URL automatically)
+const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/$/, '');
+async function sendImage(userId, file) {
+  if (!PUBLIC_URL) { console.error('[qr] PUBLIC_URL is not set, cannot send', file); return; }
+  const url = `${PUBLIC_URL}/qr/${encodeURIComponent(file)}`;
+  remember(userId, await fb({ recipient: { id: userId }, messaging_type: 'RESPONSE', message: { attachment: { type: 'image', payload: { url, is_reusable: true } } } }));
+}
+async function sendReply(userId, r) {
+  if (typeof r === 'string') return sendText(userId, r);
+  if (r && r.image) return sendImage(userId, r.image);
 }
 
 // ---------- handle one incoming event ----------
@@ -72,10 +85,13 @@ async function handleEvent(ev) {
   if (ev.message && ev.message.is_echo) {
     const customer = ev.recipient && ev.recipient.id;
     const fromThisApp = process.env.APP_ID && String(ev.message.app_id) === String(process.env.APP_ID);
-    const mine = fromThisApp || sentMids.has(ev.message.mid) || (lastSend[customer] && Date.now() - lastSend[customer] < 20000);
+    // With APP_ID set, the app_id tells us for sure; without it, guess by timing.
+    const mine = fromThisApp || sentMids.has(ev.message.mid) ||
+      (!process.env.APP_ID && lastSend[customer] && Date.now() - lastSend[customer] < 20000);
     console.log(`[echo] to=${customer} app_id=${ev.message.app_id || 'none'} mine=${!!mine}`);
     if (customer && !mine) {
       const waiting = cancelPending(customer); // admin answered in time: bot stays quiet for those messages
+      delete active[customer]; // admin took over: next customer message waits again
       bot.noteAdminReply(customer, ev.message.text, waiting);
       if (DELAY_MS <= 0) { pause(customer, 'admin replied manually'); console.log('[admin replied] bot paused for', customer); }
       else console.log('[admin replied] bot will wait again on the next message from', customer);
@@ -99,12 +115,18 @@ async function handleEvent(ev) {
 // ---------- wait for the admin first, then answer ----------
 // If the admin does not reply within REPLY_DELAY_MINUTES (default 10), the bot answers
 // everything the customer sent in the meantime. 0 = answer immediately.
+// Once the bot has answered a customer, it keeps answering that customer right away
+// until the admin replies manually again (or the chat is quiet for ACTIVE_HOURS).
 const DELAY_MS = Number(process.env.REPLY_DELAY_MINUTES ?? 10) * 60e3;
+const ACTIVE_MS = Number(process.env.ACTIVE_HOURS ?? 24) * 3600e3;
 const pending = {}; // userId -> { texts: [], timer }
+const active = {};  // userId -> time the bot last answered
+const isActive = (id) => active[id] && Date.now() - active[id] < ACTIVE_MS;
 async function answer(userId, text) {
   fb({ recipient: { id: userId }, sender_action: 'typing_on' }).catch(() => {});
   const out = await bot.respond(userId, text);
-  for (const r of out.replies) await sendText(userId, r);
+  for (const r of out.replies) await sendReply(userId, r);
+  active[userId] = Date.now();
   if (out.handoff) {
     pause(userId, out.handoff.reason);
     logHandoff(userId, out.handoff, out.orderText ? 'ORDER MESSAGE:\n' + out.orderText : '');
@@ -114,7 +136,7 @@ function queueAnswer(userId, text) {
   queues[userId] = (queues[userId] || Promise.resolve()).then(() => answer(userId, text)).catch((e) => console.error('[handler error]', e));
 }
 function schedule(userId, text) {
-  if (DELAY_MS <= 0) { queueAnswer(userId, text); return; }
+  if (DELAY_MS <= 0 || isActive(userId)) { queueAnswer(userId, text); return; }
   const p = pending[userId] || (pending[userId] = { texts: [], timer: null });
   p.texts.push(text);
   if (!p.timer) {
@@ -150,6 +172,16 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
 
   if (url.pathname === '/' ) { res.end('CHEWSY bot is running 🍪'); return; }
+
+  // Payment QR images, only files that are in the qr/ folder
+  if (req.method === 'GET' && url.pathname.startsWith('/qr/')) {
+    const name = decodeURIComponent(url.pathname.slice(4));
+    const q = bot.listQr().find((x) => x.file === name);
+    if (!q) { res.statusCode = 404; res.end('Not found'); return; }
+    res.setHeader('content-type', /\.png$/i.test(q.file) ? 'image/png' : 'image/jpeg');
+    fs.createReadStream(path.join(bot.QR_DIR, q.file)).pipe(res);
+    return;
+  }
 
   // Meta webhook verification
   if (req.method === 'GET' && url.pathname === '/webhook') {

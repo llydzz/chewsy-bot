@@ -28,7 +28,21 @@ function section(kb, prefix) {
 function getOrderForm(kb) { return section(kb, 'Order form'); }
 function getCompletedReply(kb) { return section(kb, 'After the customer sends a completed'); }
 
+// ---------- payment QR images (files in the qr/ folder, e.g. qr/gcash.png) ----------
+const QR_DIR = path.join(__dirname, 'qr');
+function listQr() {
+  try {
+    return fs.readdirSync(QR_DIR)
+      .filter((f) => /\.(png|jpe?g)$/i.test(f))
+      .map((f) => ({ name: f.replace(/\.[^.]+$/, '').toLowerCase(), file: f }));
+  } catch (_) { return []; }
+}
+
 function buildSystemPrompt(kb) {
+  const qrs = listQr().map((q) => q.name);
+  const qrRule = qrs.length
+    ? `- [[SEND_QR: name]] : when the customer asks for a QR code or the payment details of a method. Available QR names: ${qrs.join(', ')}. Use one tag per QR (e.g. [[SEND_QR: ${qrs[0]}]]). The system sends the QR image itself; write a short line before it, like "Eto po ang ${qrs[0]} QR namin." If they ask for a method without a QR here, say the admin will send the details (handoff).`
+    : '- There are no QR images available. If the customer asks for a QR or account details, say the admin will send them (handoff).';
   return `You are the Messenger assistant of CHEWSY, a small cookie business in the Philippines. You chat with customers on the CHEWSY Facebook page.
 
 Use ONLY the knowledge base below for facts. Never invent prices, flavors, promos, discounts, stock, schedules or delivery times. If something is not in the knowledge base, say the admin will reply to them, and use the handoff tag.
@@ -36,6 +50,7 @@ Use ONLY the knowledge base below for facts. Never invent prices, flavors, promo
 Style: Taglish, warm, polite ("po"), short messages (1 to 4 short lines). Reply in the customer's language mix (English if they write English). Do not use markdown formatting like ** or #.
 
 Control tags: put these at the very END of your reply when needed (the customer never sees them):
+${qrRule}
 - [[SEND_FORM]] : when the customer wants to order (or you are ready to take the order). Write a one-line intro before it; the system will send the exact order form itself. Do NOT type the form yourself.
 - [[ORDER_COMPLETE]] : when the customer has sent a message that fills in the order form (name, contact number, order, quantity, delivery/pick-up, address if delivery, time, payment). If a field is missing, politely ask only for the missing fields instead (no tag). When complete, use the tag; the system will send the exact confirmation text, so write nothing else.
 - [[HANDOFF: short reason]] : when the customer is upset or complaining, asks something not in the knowledge base (custom orders, bulk or event orders, special requests, discounts, allergy or ingredient details, exact stock, delivery time promises), sends a payment screenshot or receipt, asks to talk to a human, or you are unsure. In the visible part say politely that the admin will reply soon (e.g. "Pasensya na po, i-check po muna ng admin at magrereply po sila agad."). If upset, apologize sincerely first.
@@ -149,11 +164,16 @@ async function respond(userId, text, ask = callAI) {
   const wantsForm = tags.form.test(raw);
   const done = tags.done.test(raw);
   const handMatch = raw.match(tags.hand);
+  const qrTag = /\[\[SEND_QR:?\s*([^\]]*)\]\]/gi;
+  const available = listQr();
+  const qrFiles = [...raw.matchAll(qrTag)]
+    .map((m) => available.find((q) => q.name === m[1].trim().toLowerCase()))
+    .filter(Boolean);
   let visible = raw
-    .replace(tags.form, '').replace(tags.done, '').replace(new RegExp(tags.hand, 'ig'), '')
+    .replace(tags.form, '').replace(tags.done, '').replace(new RegExp(tags.hand, 'ig'), '').replace(qrTag, '')
     .replace(/\*\*/g, '').trim();
 
-  const replies = [];
+  const replies = []; // strings, or { image: 'gcash.png' }
   let handoff = null;
 
   if (done) {
@@ -162,12 +182,13 @@ async function respond(userId, text, ask = callAI) {
   } else {
     if (visible) replies.push(visible);
     if (wantsForm) replies.push(getOrderForm(kb));
+    for (const q of qrFiles) replies.push({ image: q.file });
     if (handMatch) handoff = { kind: 'human', reason: (handMatch[1] || 'needs human').trim() };
   }
   if (!replies.length) replies.push('Hi po! Ano pong maitutulong namin? 🍪');
 
-  push(h, 'assistant', replies.join('\n'));
+  push(h, 'assistant', replies.map((r) => (typeof r === 'string' ? r : `[sent QR image: ${r.image}]`)).join('\n'));
   return { replies, handoff, orderText: done ? text : undefined };
 }
 
-module.exports = { callGemini, callAI, respond, resetHistory, noteAdminReply, section, getOrderForm, getCompletedReply, buildSystemPrompt, readKnowledge, MODEL, providerLabel };
+module.exports = { callGemini, callAI, respond, resetHistory, noteAdminReply, listQr, QR_DIR, section, getOrderForm, getCompletedReply, buildSystemPrompt, readKnowledge, MODEL, providerLabel };
