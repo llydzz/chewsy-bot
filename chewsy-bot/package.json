@@ -1,0 +1,14 @@
+{
+  "name": "chewsy-bot",
+  "version": "1.0.0",
+  "description": "CHEWSY Facebook Messenger auto-reply bot powered by Claude",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "chat": "node chat-test.js",
+    "test": "node --test test.js"
+  },
+  "engines": { "node": ">=18" },
+  "license": "UNLICENSED",
+  "private": true
+}
