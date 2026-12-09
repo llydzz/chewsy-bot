@@ -168,10 +168,18 @@ function validSignature(raw, header) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+const legal = require('./legal');
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
 
   if (url.pathname === '/' ) { res.end('CHEWSY bot is running 🍪'); return; }
+
+  // Public pages that Meta requires for going Live
+  if (url.pathname === '/privacy' || url.pathname === '/data-deletion') {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.end(url.pathname === '/privacy' ? legal.PRIVACY : legal.DELETION);
+    return;
+  }
 
   // Payment QR images, only files that are in the qr/ folder
   if (req.method === 'GET' && url.pathname.startsWith('/qr/')) {
